@@ -37,6 +37,8 @@ static const WCHAR tape_hardware_id[] = L"SCSI\\SEQUENTIAL&VEN_WINE&PROD_RAW\0";
 static const WCHAR scsi_service[] = L"wine_scsi";
 static const GUID wine_tape_interface_guid =
     {0x53f5630b, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
+static const GUID wine_storageport_interface_guid = /* GUID_DEVINTERFACE_STORAGEPORT */
+    {0x2accfe60, 0xc130, 0x11d2, {0xb0, 0x82, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
 static const DEVPROPKEY wine_device_parent_key =
     {{0x4340a6c5, 0x93fa, 0x4706, {0x97, 0x2c, 0x7b, 0x64, 0x80, 0x08, 0xa5, 0xa7}}, 8};
 
@@ -224,12 +226,12 @@ static WCHAR *get_interface_path( HDEVINFO set, SP_DEVICE_INTERFACE_DATA *iface 
     return (WCHAR *)detail;
 }
 
-static void unlink_tape_interface( HDEVINFO set, SP_DEVINFO_DATA *device )
+static void unlink_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const GUID *guid )
 {
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
     WCHAR *buffer, *path;
 
-    if (!SetupDiEnumDeviceInterfaces( set, device, &wine_tape_interface_guid, 0, &iface )) return;
+    if (!SetupDiEnumDeviceInterfaces( set, device, guid, 0, &iface )) return;
     if (!(buffer = get_interface_path( set, &iface ))) return;
     path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
     if (!wcsncmp( path, L"\\\\?\\", 4 ))
@@ -265,8 +267,22 @@ static void remove_scsi_devices(void)
         {
             if (!SetupDiGetDeviceInstanceIdW( set, &device, instance, ARRAY_SIZE(instance), NULL ) ||
                 !is_wine_tape_device( instance )) continue;
-            unlink_tape_interface( set, &device );
+            unlink_interface( set, &device, &wine_tape_interface_guid );
             SetupDiRemoveDevice( set, &device );
+        }
+        SetupDiDestroyDeviceInfoList( set );
+    }
+
+    /* drop the storage-port interface DOS-device mapping before the adapter node
+     * itself is removed by the DIGCF_ALLCLASSES sweep below. */
+    set = SetupDiGetClassDevsW( &wine_storageport_interface_guid, NULL, NULL, DIGCF_DEVICEINTERFACE );
+    if (set != INVALID_HANDLE_VALUE)
+    {
+        for (index = 0; SetupDiEnumDeviceInfo( set, index, &device ); index++)
+        {
+            if (!SetupDiGetDeviceInstanceIdW( set, &device, instance, ARRAY_SIZE(instance), NULL ) ||
+                !is_wine_scsi_adapter( instance )) continue;
+            unlink_interface( set, &device, &wine_storageport_interface_guid );
         }
         SetupDiDestroyDeviceInfoList( set );
     }
@@ -296,20 +312,27 @@ static WCHAR *make_unix_nt_path( const WCHAR *path )
     return ret;
 }
 
-static void mark_interface_linked( const WCHAR *path )
+static void mark_interface_linked( const WCHAR *path, const GUID *guid )
 {
     static const WCHAR key_prefix[] =
-        L"System\\CurrentControlSet\\Control\\DeviceClasses\\{53f5630b-b6bf-11d0-94f2-00a0c91efb8b}\\##?#";
+        L"System\\CurrentControlSet\\Control\\DeviceClasses\\";
+    static const WCHAR key_infix[] = L"\\##?#";
     static const WCHAR key_suffix[] = L"\\#\\Control";
-    WCHAR *key_path;
+    WCHAR guid_str[39], *key_path;
     DWORD linked = 1;
     SIZE_T length;
     HKEY key;
 
     if (wcsncmp( path, L"\\\\?\\", 4 )) return;
-    length = ARRAY_SIZE(key_prefix) + wcslen( path + 4 ) + ARRAY_SIZE(key_suffix);
+    swprintf( guid_str, ARRAY_SIZE(guid_str),
+              L"{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}",
+              (unsigned long)guid->Data1, guid->Data2, guid->Data3,
+              guid->Data4[0], guid->Data4[1], guid->Data4[2], guid->Data4[3],
+              guid->Data4[4], guid->Data4[5], guid->Data4[6], guid->Data4[7] );
+    length = ARRAY_SIZE(key_prefix) + ARRAY_SIZE(guid_str) + ARRAY_SIZE(key_infix)
+             + wcslen( path + 4 ) + ARRAY_SIZE(key_suffix);
     if (!(key_path = malloc( length * sizeof(*key_path) ))) return;
-    swprintf( key_path, length, L"%s%s%s", key_prefix, path + 4, key_suffix );
+    swprintf( key_path, length, L"%s%s%s%s%s", key_prefix, guid_str, key_infix, path + 4, key_suffix );
     if (!RegCreateKeyExW( HKEY_LOCAL_MACHINE, key_path, 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL ))
     {
         RegSetValueExW( key, L"Linked", 0, REG_DWORD, (const BYTE *)&linked, sizeof(linked) );
@@ -335,12 +358,52 @@ static void expose_tape_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const 
     }
 
     path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
-    mark_interface_linked( path );
+    mark_interface_linked( path, &wine_tape_interface_guid );
     if ((target = make_unix_nt_path( config->path )))
     {
         DefineDosDeviceW( DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM, path + 4, NULL );
         if (!DefineDosDeviceW( DDD_NO_BROADCAST_SYSTEM | DDD_RAW_TARGET_PATH, path + 4, target ))
             WARN( "failed to map tape interface %s to %s, error %lu\n",
+                  debugstr_w(path), debugstr_w(target), GetLastError() );
+        free( target );
+    }
+    free( buffer );
+}
+
+/* Expose a GUID_DEVINTERFACE_STORAGEPORT interface on the SCSI adapter node.
+ * SPTI applications (e.g. OP-175) locate the HBA by querying this interface on
+ * the adapter via CM_Get_Device_Interface_List(); without it they never obtain
+ * a port handle and report "no drive found". The interface is mapped to a Unix
+ * sg device so the resulting handle services IOCTL_SCSI_GET_INQUIRY_DATA and
+ * IOCTL_SCSI_PASS_THROUGH(_DIRECT) through ntdll's existing SG_IO path.
+ *
+ * NB: this maps the port to a single sg device. Representing multiple targets
+ * behind one port requires target->sg routing in the IOCTL handler (see the
+ * ntdll SCSI passthrough path); for the common one-drive-per-port layout this
+ * mapping is sufficient. */
+static void expose_storageport_interface( HDEVINFO set, SP_DEVINFO_DATA *adapter, const WCHAR *unix_path )
+{
+    SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
+    WCHAR *buffer, *path, *target;
+
+    if (!SetupDiCreateDeviceInterfaceW( set, adapter, &wine_storageport_interface_guid, NULL, 0, &iface ))
+    {
+        WARN( "failed to create storage-port interface, error %lu\n", GetLastError() );
+        return;
+    }
+    if (!(buffer = get_interface_path( set, &iface )))
+    {
+        WARN( "failed to get storage-port interface, error %lu\n", GetLastError() );
+        return;
+    }
+
+    path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
+    mark_interface_linked( path, &wine_storageport_interface_guid );
+    if ((target = make_unix_nt_path( unix_path )))
+    {
+        DefineDosDeviceW( DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM, path + 4, NULL );
+        if (!DefineDosDeviceW( DDD_NO_BROADCAST_SYSTEM | DDD_RAW_TARGET_PATH, path + 4, target ))
+            WARN( "failed to map storage-port interface %s to %s, error %lu\n",
                   debugstr_w(path), debugstr_w(target), GetLastError() );
         free( target );
     }
@@ -368,6 +431,9 @@ void install_scsi_devices(void)
 
     if (!create_scsi_device( set, adapter_instance, &GUID_DEVCLASS_SCSIADAPTER, adapter_desc,
                              adapter_hardware_id, sizeof(adapter_hardware_id), &adapter )) goto done;
+
+    /* Advertise the adapter as an openable SPTI storage port. */
+    if (count) expose_storageport_interface( set, &adapter, devices[0].path );
 
     for (i = 0; i < count; i++)
     {
