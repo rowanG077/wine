@@ -23,6 +23,8 @@
 #include <cfgmgr32.h>
 #include <devguid.h>
 #include <setupapi.h>
+#define WINE_MOUNTMGR_EXTENSIONS
+#include <ddk/mountmgr.h>
 
 #include "wine/debug.h"
 
@@ -226,6 +228,8 @@ static WCHAR *get_interface_path( HDEVINFO set, SP_DEVICE_INTERFACE_DATA *iface 
     return (WCHAR *)detail;
 }
 
+static void create_device_symlink( const WCHAR *name, const WCHAR *unix_path );
+
 static void unlink_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const GUID *guid )
 {
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
@@ -235,7 +239,7 @@ static void unlink_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const GUID 
     if (!(buffer = get_interface_path( set, &iface ))) return;
     path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
     if (!wcsncmp( path, L"\\\\?\\", 4 ))
-        DefineDosDeviceW( DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM, path + 4, NULL );
+        create_device_symlink( path + 4, NULL );
     free( buffer );
 }
 
@@ -299,17 +303,46 @@ static void remove_scsi_devices(void)
     SetupDiDestroyDeviceInfoList( set );
 }
 
-static WCHAR *make_unix_nt_path( const WCHAR *path )
+/* Create a DosDevices symlink <name> -> <unix_path> via the mount manager, so a
+ * SPTI app that CreateFile()s the interface path reaches the sg device. Unlike
+ * DefineDosDevice's object symlink (which targets \??\unix\... and is resolved
+ * server-side, where \??\unix is unknown -> STATUS_OBJECT_PATH_NOT_FOUND), this
+ * is a real dosdevices/ filesystem symlink resolved client-side by ntdll. See
+ * BDT-BEDROCK docs/op175-debug. Passing a NULL unix_path removes the link. */
+static void create_device_symlink( const WCHAR *name, const WCHAR *unix_path )
 {
-    static const WCHAR prefix[] = L"\\??\\unix";
-    WCHAR *ret, *p;
-    SIZE_T length = wcslen( path );
+    struct mountmgr_device_symlink *input;
+    int name_len, path_len;
+    DWORD size, ret;
+    char *buffer;
+    HANDLE mgr;
 
-    if (!(ret = malloc( (length + ARRAY_SIZE(prefix)) * sizeof(*ret) ))) return NULL;
-    wcscpy( ret, prefix );
-    wcscpy( ret + ARRAY_SIZE(prefix) - 1, path );
-    for (p = ret + ARRAY_SIZE(prefix) - 1; *p; p++) if (*p == '/') *p = '\\';
-    return ret;
+    name_len = WideCharToMultiByte( CP_UNIXCP, 0, name, -1, NULL, 0, NULL, NULL );
+    path_len = unix_path ? WideCharToMultiByte( CP_UNIXCP, 0, unix_path, -1, NULL, 0, NULL, NULL ) : 0;
+    size = sizeof(*input) + name_len + path_len;
+    if (!(buffer = calloc( 1, size ))) return;
+
+    input = (struct mountmgr_device_symlink *)buffer;
+    input->dev_offset = sizeof(*input);
+    WideCharToMultiByte( CP_UNIXCP, 0, name, -1, buffer + input->dev_offset, name_len, NULL, NULL );
+    if (unix_path)
+    {
+        input->dest_offset = sizeof(*input) + name_len;
+        WideCharToMultiByte( CP_UNIXCP, 0, unix_path, -1, buffer + input->dest_offset, path_len, NULL, NULL );
+    }
+
+    mgr = CreateFileW( MOUNTMGR_DOS_DEVICE_NAME, GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, 0 );
+    if (mgr == INVALID_HANDLE_VALUE)
+        WARN( "failed to open mount manager, error %lu\n", GetLastError() );
+    else
+    {
+        if (!DeviceIoControl( mgr, IOCTL_MOUNTMGR_DEFINE_DEVICE_SYMLINK, buffer, size, NULL, 0, &ret, NULL ))
+            WARN( "failed to link %s -> %s, error %lu\n",
+                  debugstr_w(name), debugstr_w(unix_path), GetLastError() );
+        CloseHandle( mgr );
+    }
+    free( buffer );
 }
 
 static void mark_interface_linked( const WCHAR *path, const GUID *guid )
@@ -344,7 +377,7 @@ static void mark_interface_linked( const WCHAR *path, const GUID *guid )
 static void expose_tape_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const struct tape_config *config )
 {
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
-    WCHAR *buffer, *path, *target;
+    WCHAR *buffer, *path;
 
     if (!SetupDiCreateDeviceInterfaceW( set, device, &wine_tape_interface_guid, NULL, 0, &iface ))
     {
@@ -359,14 +392,7 @@ static void expose_tape_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const 
 
     path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
     mark_interface_linked( path, &wine_tape_interface_guid );
-    if ((target = make_unix_nt_path( config->path )))
-    {
-        DefineDosDeviceW( DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM, path + 4, NULL );
-        if (!DefineDosDeviceW( DDD_NO_BROADCAST_SYSTEM | DDD_RAW_TARGET_PATH, path + 4, target ))
-            WARN( "failed to map tape interface %s to %s, error %lu\n",
-                  debugstr_w(path), debugstr_w(target), GetLastError() );
-        free( target );
-    }
+    create_device_symlink( path + 4, config->path );
     free( buffer );
 }
 
@@ -384,7 +410,7 @@ static void expose_tape_interface( HDEVINFO set, SP_DEVINFO_DATA *device, const 
 static void expose_storageport_interface( HDEVINFO set, SP_DEVINFO_DATA *adapter, const WCHAR *unix_path )
 {
     SP_DEVICE_INTERFACE_DATA iface = {sizeof(iface)};
-    WCHAR *buffer, *path, *target;
+    WCHAR *buffer, *path;
 
     if (!SetupDiCreateDeviceInterfaceW( set, adapter, &wine_storageport_interface_guid, NULL, 0, &iface ))
     {
@@ -399,14 +425,7 @@ static void expose_storageport_interface( HDEVINFO set, SP_DEVINFO_DATA *adapter
 
     path = ((SP_DEVICE_INTERFACE_DETAIL_DATA_W *)buffer)->DevicePath;
     mark_interface_linked( path, &wine_storageport_interface_guid );
-    if ((target = make_unix_nt_path( unix_path )))
-    {
-        DefineDosDeviceW( DDD_REMOVE_DEFINITION | DDD_NO_BROADCAST_SYSTEM, path + 4, NULL );
-        if (!DefineDosDeviceW( DDD_NO_BROADCAST_SYSTEM | DDD_RAW_TARGET_PATH, path + 4, target ))
-            WARN( "failed to map storage-port interface %s to %s, error %lu\n",
-                  debugstr_w(path), debugstr_w(target), GetLastError() );
-        free( target );
-    }
+    create_device_symlink( path + 4, unix_path );
     free( buffer );
 }
 
