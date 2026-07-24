@@ -20,6 +20,7 @@
 #include <stdlib.h>
 
 #include <windows.h>
+#include <winioctl.h>
 #include <cfgmgr32.h>
 #include <devguid.h>
 #include <setupapi.h>
